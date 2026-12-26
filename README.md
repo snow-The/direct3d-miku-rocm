@@ -1,9 +1,10 @@
-# Direct3D-V3 1.1 + MIKU — ROCm patches (RX 9060 XT 16 GB / WSL2)
+# Direct3D-V3 1.1 + MIKU + SkinTokens — ROCm patches (RX 9060 XT 16 GB / WSL2)
 
-Community ROCm patches for two upstream projects:
+Community ROCm patches for three upstream projects:
 
 - **Direct3D-V3 1.1** — geometry generation stage (coarse mesh + reference image → high-poly mesh). Upstream: <https://github.com/DreamTechAI/Direct3D-V3> (MIT).
 - **MIKU** — multiview albedo + PBR (albedo → MR → UV bake → inpaint → GLB). Upstream: <https://github.com/DreamTechAI/MIKU> (Apache-2.0).
+- **SkinTokens** — automatic rigging / skinning (TokenRig + FSQ-CVAE). Upstream: <https://github.com/VAST-AI-Research/SkinTokens> (MIT).
 
 This repository contains **patches and helper scripts only**. It does not contain model weights, character assets, generated meshes, or textures.
 
@@ -19,6 +20,7 @@ Tested on **AMD Radeon RX 9060 XT 16 GB**, WSL2 Ubuntu, `torch 2.14.0+rocm10.0.0
 | MIKU full pipeline (albedo → MR(PBR) → UV bake → inpaint → GLB) | **Works** on ROCm with `--offload sequential`; tested on a 50k-face character mesh |
 | MIKU `--albedo-only` | **Works** on ROCm with `--offload sequential` |
 | MIKU visual quality | **Not production-ready** — albedo is pale/washed out, low contrast, blurry, with pink patches; roughness/metallic ranges are narrow (glossy look). The upstream geometry/foreground/GLB validator passes, but it makes no material-accuracy claim |
+| SkinTokens (TokenRig + FSQ-CVAE) with `--use_transfer` | **Works** on ROCm via SDPA fallback (no flash-attn build); tested on bundled giraffe and a MIKU-textured character GLB; textures/scale preserved. Weight quality not production-tested |
 | InfiniSplat v3 / gsplat official 3DGS rendering on ROCm | **Not working**; not included in this repo |
 
 Only one GPU / one ROCm stack has been tested. Treat this as a working starting point, not a supported distribution.
@@ -48,6 +50,14 @@ Only one GPU / one ROCm stack has been tested. Treat this as a working starting 
 
 Not included: the experimental `accel/` directory (quantization/Triton experiments and a `.pt` file) and `infer.py.bak`.
 
+### `patches/skintokens-rocm.patch` (upstream commit `273b691`)
+
+2 files, +8 / −3 lines, plus the SDPA shim in `skintokens/flash_attn/`:
+
+- `src/model/tokenrig.py` — use `attn_implementation="sdpa"` instead of CUDA-only `flash_attention_2`.
+- `demo.py` — make `import gradio` optional for CLI use (gradio_client may be absent in a ROCm env).
+- `skintokens/flash_attn/` — a ~30-line pure PyTorch SDPA shim providing `flash_attn.flash_attn_interface.flash_attn_func` (returns `(out, None)`); the other call sites already have PyTorch SDPA fallbacks. No flash-attn compilation is needed.
+
 ## Install
 
 ```bash
@@ -56,13 +66,19 @@ git clone https://github.com/DreamTechAI/MIKU
 git -C MIKU checkout 1d553b1
 git clone https://github.com/DreamTechAI/Direct3D-V3
 git -C Direct3D-V3 checkout 9429fd8
+git clone https://github.com/VAST-AI-Research/SkinTokens
+git -C SkinTokens checkout 273b691
 
 # 2. Apply patches
 git -C MIKU apply /path/to/direct3d-miku-rocm/patches/miku-rocm.patch
 git -C Direct3D-V3 apply /path/to/direct3d-miku-rocm/patches/direct3d-v3-rocm.patch
+git -C SkinTokens apply /path/to/direct3d-miku-rocm/patches/skintokens-rocm.patch
+
+# 3. SkinTokens ROCm: put the SDPA shim on PYTHONPATH (no flash-attn build)
+export PYTHONPATH=/path/to/direct3d-miku-rocm/skintokens:/path/to/SkinTokens:$PYTHONPATH
 ```
 
-Install each project's Python dependencies in its own environment (see upstream READMEs). The tested MIKU environment used a Python 3.14 venv with `torch 2.14.0+rocm10.0.0`, plus side-loaded `diffusers 0.37.0`, `xatlas 0.0.11`, `numba 0.68.1`, `llvmlite 0.50`, `gdown 7.0.1`, `beautifulsoup4`, `peft 0.20.0`, `tokenizers 0.23.1`, `transformers 5.16.1`. The tested Direct3D-V3 environment used the same ROCm torch and the upstream requirements.
+Install each project's Python dependencies in its own environment (see upstream READMEs). The tested MIKU environment used a Python 3.14 venv with `torch 2.14.0+rocm10.0.0`, plus side-loaded `diffusers 0.37.0`, `xatlas 0.0.11`, `numba 0.68.1`, `llvmlite 0.50`, `gdown 7.0.1`, `beautifulsoup4`, `peft 0.20.0`, `tokenizers 0.23.1`, `transformers 5.16.1`. The tested Direct3D-V3 environment used the same ROCm torch and the upstream requirements. The tested SkinTokens environment used a Python 3.13 venv with `torch 2.14.0+rocm10.0.0`, side-loaded `lightning 2.6.6`, `python-box`, `fast-simplification`, `gradio`/`bottle`/`tornado`, `requests`, `diffusers 0.37.0` (0.43 lacks `diffusers.models.normalization.LayerNorm`), and `bpy 5.3.1` wheel (needs system `libSM.so.6`, `libxext6`, `libxrender1`, `libxxf86vm1`, `libxfixes3`, `libxi6`). `open3d` is only used by `BpyParser.export_ply` and was not installed; `fast-simplification` was not called in the tested CLI path.
 
 ## Run
 
@@ -119,23 +135,44 @@ python infer.py \
 - `--texture` is **not supported** by this patch (CUDA-only dependencies).
 - The tested 16 GB runs used `stream_blocks=1` and the `DIRECT3D_V3_*` env flags above; see upstream `infer.py` for the exact flags.
 
+### SkinTokens (ROCm, `--use_transfer`)
+
+```bash
+cd SkinTokens
+export PYTHONPATH=/path/to/direct3d-miku-rocm/skintokens:/path/to/SkinTokens:$PYTHONPATH
+python demo.py \
+  --input /path/to/textured_mesh.glb \
+  --output /path/to/char_rigged.glb \
+  --use_transfer \
+  --model_ckpt experiments/articulation_xl_quantization_256_token_4/grpo_1400.ckpt
+```
+
+- Use the MIKU `textured_mesh.glb` directly (do not convert to OBJ; that drops the embedded MR texture).
+- `--use_transfer` is required to keep the original mesh, UV, textures and scale.
+- The tested run used `torch 2.14.0+rocm10.0.0` (no downgrade to 2.7.0 needed) and the SDPA shim above; no flash-attn build.
+- Not tested: `--use_postprocess`, `--use_skeleton`, batch mode, `hf_path`, Gradio UI.
+
 ## Tested results (for reference)
 
 - MIKU kaguya full run: `rc=0`, wall **289.9 s** (albedo 109.8 s, PBR 139.2 s); VRAM peak **13,870 MB** / min free 2,320 MB (16,191 MB total); RAM min available **7,576 MB**; swap free 8,189 MB unused; guard not triggered. Output GLB 5,805,860 B, 49,998 faces, 149,870 verts, UV, PBRMaterial, baseColorTexture + metallicRoughnessTexture.
 - MIKU axe `--albedo-only`: `rc=0`, wall **256.5 s**; VRAM peak 12,194 MB; before the text-encoder release patch RAM peaked at 31,055 MB (nearly exhausting a 32.8 GB host) — the release patch was added afterwards.
 - Direct3D-V3 1.1 3/4-view + hair reference, 50k target: `rc=0`, wall **111.34 s**; raw 1024 mesh 730,912 v / 1,462,248 f → built-in simplify → **24,859 verts / 50,000 faces**; VRAM peak 5.382 GB; output POSITION-only GLB (no UV). Topology: 111 components, 0 boundary edges, 74,697 manifold edges, 150 non-manifold (>2) edges, watertight False. The generated hair was a short bob, not the long hair in the reference; the coarse mesh was Body-only (no Hair), which is the likely cause.
+- SkinTokens ROCm, bundled giraffe: `rc=0`, wall **58.4 s**; VRAM peak **11,822 MB** / min free 4,369 MB; RAM available min 24.4 GB; swap 0; guard not triggered. Output 6,628,612 B: 53 nodes, 1 skin / 51 joints, 3 primitives, 2 images, bounds same as input.
+- SkinTokens ROCm, MIKU-textured kaguya v2 (`--use_transfer`): `rc=0`, wall **67.3 s**; VRAM peak **12,295 MB** / min free 3,896 MB; RAM available min 24.5 GB; swap 0; guard not triggered. Output 9,620,160 B: 54 nodes, 1 skin / **52 joints**, 1 mesh, 1 material, 2 images/textures; albedo + MR PNG bytes identical to the MIKU GLB; bounds identical to input; weights sum 1.0 for all 131,460 vertices; max 4 influences. Rest pose and a pose stress test rendered; deformation works, but weight quality is not production-tested.
 
 ## Licenses and attribution
 
 - Upstream **MIKU** is Apache-2.0; its license is in `licenses/MIKU-LICENSE`.
 - Upstream **Direct3D-V3** is MIT; its license is in `licenses/Direct3D-V3-LICENSE`.
+- Upstream **SkinTokens** is MIT; its license is in `licenses/SkinTokens-LICENSE`.
 - This repository's original patch/helper code is released under Apache-2.0 (`LICENSE`).
-- Model weights are **not** included. Check each weight's license/terms (MIKU, Direct3D-V3, DINOv3, FLUX.2 Klein, etc.) before commercial use.
+- Model weights are **not** included. Check each weight's license/terms (MIKU, Direct3D-V3, SkinTokens, DINOv3, FLUX.2 Klein, etc.) before commercial use.
 
 ## Limitations / TODO
 
 - Direct3D-V3 `--texture` stage not ported (nvdiffrast + direct3d_texture_voxelization).
 - InfiniSplat v3 / gsplat official 3DGS rendering on ROCm not working.
 - MIKU visual quality needs work (albedo brightness/contrast, roughness/metallic calibration).
+- SkinTokens ROCm: no numerical comparison against official CUDA bf16 output; `--use_postprocess`, `--use_skeleton`, batch, `hf_path`, Gradio UI not tested; output joints are generic `bone_0..bone_51` (no semantic names / hair bones); weight quality only visually stress-tested.
 - Only tested on RX 9060 XT 16 GB / WSL2 / torch 2.14+rocm10.0; other gfx targets may need `PYTORCH_ROCM_ARCH` and ROCm header paths adjusted.
 - The Direct3D-V3 patch changes some local defaults (`DEFAULT_MODEL_ID`, `DEFAULT_MAX_TOKENS`, `DEFAULT_TARGET_FACES`) and passes `background_removed=True`; review before using with other configs.

@@ -1,0 +1,38 @@
+diff --git a/demo.py b/demo.py
+index a2cb3a2..41f3919 100755
+--- a/demo.py
++++ b/demo.py
+@@ -9,13 +9,17 @@ import time
+ from pathlib import Path
+ from typing import List, Iterable, Optional, Tuple
+ 
+-import gradio as gr
++try:
++    import gradio as gr
++except Exception as _e:  # ROCm env: optional GUI deps (gradio_client etc.) may be absent for CLI use
++    gr = None
+ import requests
+ from torch import Tensor
+ from tqdm import tqdm
+ 
+ os.environ["XFORMERS_IGNORE_FLASH_VERSION_CHECK"] = "1"
+-gr.TEMP_DIR = "tmp_gradio"
++if gr is not None:
++    gr.TEMP_DIR = "tmp_gradio"
+ 
+ from src.data.dataset import DatasetConfig, RigDatasetModule
+ from src.data.transform import Transform
+diff --git a/src/model/tokenrig.py b/src/model/tokenrig.py
+index ab35e3f..0105aa1 100755
+--- a/src/model/tokenrig.py
++++ b/src/model/tokenrig.py
+@@ -106,7 +106,8 @@ class TokenRig(ModelSpec):
+         llm_config.torch_dtype = torch.bfloat16
+         llm_config.pre_norm = True
+         self.llm_config = llm_config
+-        self.transformer = AutoModelForCausalLM.from_config(config=llm_config, attn_implementation="flash_attention_2").to(torch.bfloat16)
++        # ROCm port: flash_attention_2 is CUDA-only; use PyTorch SDPA (with a flash_attn SDPA shim for the other call sites).
++        self.transformer = AutoModelForCausalLM.from_config(config=llm_config, attn_implementation="sdpa").to(torch.bfloat16)
+         
+         self.output_proj = nn.Sequential(
+             nn.Linear(self.mesh_encoder.width, self.hidden_size),

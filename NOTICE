@@ -7,6 +7,8 @@ This repository contains patches and helper scripts for:
   See licenses/MIKU-LICENSE.
 - Direct3D-V3 (https://github.com/DreamTechAI/Direct3D-V3), licensed under MIT.
   See licenses/Direct3D-V3-LICENSE.
+- SkinTokens (https://github.com/VAST-AI-Research/SkinTokens), licensed under MIT.
+  See licenses/SkinTokens-LICENSE.
 
 The patches modify upstream source code. Upstream copyright and license notices
 remain in the upstream repositories and in the license files above.
