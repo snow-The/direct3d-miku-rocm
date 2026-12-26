@@ -1,0 +1,703 @@
+diff --git a/direct3d/models/checkpoint.py b/direct3d/models/checkpoint.py
+index b16cda5..d3d88da 100644
+--- a/direct3d/models/checkpoint.py
++++ b/direct3d/models/checkpoint.py
+@@ -2,13 +2,18 @@ import torch
+ from safetensors import safe_open
+ 
+ from .sparse_dit import SparseDiT
++from .stream_weights import StreamedBlocks
+ 
+ 
+-def load_denoiser(path, config, dtype, *, allow_wrapped=False):
++def load_denoiser(path, config, dtype, *, allow_wrapped=False, device=None, stream_blocks=False):
+     with torch.device("meta"):
+         model = SparseDiT(**config)
++    if stream_blocks and (device is None or torch.device(device).type != "cuda"):
++        raise ValueError("Denoiser block streaming requires a CUDA target.")
++    weights = StreamedBlocks(model.blocks, dtype, device) if stream_blocks else None
+     keys = model.state_dict().keys()
+-    with safe_open(path, framework="pt", device="cpu") as archive:
++    backend = {"backend": "pread"} if device is not None else {}
++    with safe_open(path, framework="pt", device="cpu", **backend) as archive:
+         names = set(archive.keys())
+         prefix = ""
+         if names != keys:
+@@ -19,6 +24,15 @@ def load_denoiser(path, config, dtype, *, allow_wrapped=False):
+                     break
+             else:
+                 raise ValueError(f"Checkpoint {path} does not match the configured SparseDiT parameters.")
+-        tensors = {key: archive.get_tensor(prefix + key).to(dtype=dtype) for key in keys}
++        tensors = {}
++        for key in keys:
++            tensor = archive.get_tensor(prefix + key).to(dtype=dtype)
++            if weights is not None and key.startswith("blocks."):
++                _, layer, name = key.split(".", 2)
++                tensors[key] = weights.store(int(layer), name, tensor)
++            else:
++                tensors[key] = tensor.to(device) if device is not None else tensor
++            del tensor
+     model.load_state_dict(tensors, assign=True, strict=True)
++    model.streamed_blocks = weights
+     return model.eval()
+diff --git a/direct3d/models/decoder.py b/direct3d/models/decoder.py
+index c677160..bfdeede 100644
+--- a/direct3d/models/decoder.py
++++ b/direct3d/models/decoder.py
+@@ -1,3 +1,6 @@
++import os
++
++import torch
+ from torch import nn
+ 
+ from .sparse_atten import MLP, Attention
+@@ -13,8 +16,12 @@ class DecoderFinalLayer(nn.Module):
+         self.norm_final = norm_layer(model_channels, elementwise_affine=elementwise_affine, eps=1e-6)
+         self.linear = nn.Linear(model_channels, out_channels, bias=True)
+ 
+-    def forward(self, x):
+-        x = self.norm_final(x)
++    def forward(self, x, *, tile_last_use=False):
++        if tile_last_use:
++            for part in x.split(1024, dim=0):
++                part.copy_(self.norm_final(part))
++        else:
++            x = self.norm_final(x)
+         x = self.linear(x)
+         return x
+ 
+@@ -101,6 +108,7 @@ class PixelAttentionDecoder(nn.Module):
+         self.out_channels = out_channels
+         self.num_res_blocks = num_res_blocks
+         self.patch_size = patch_size
++        self.tile_final_norm = os.environ.get("DIRECT3D_V3_TILE_FINAL_NORM") == "1"
+ 
+         self.input_proj = nn.Linear(in_channels, model_channels)
+ 
+@@ -131,5 +139,7 @@ class PixelAttentionDecoder(nn.Module):
+ 
+         for block in self.res_blocks:
+             x = block(x, c, index, window_cache=window_cache, window_size=window_size)
+-        x = self.final_layer(x)
+-        return x
++        if (self.tile_final_norm and not torch.is_grad_enabled() and x.is_cuda
++                and x.dtype == torch.float16 and x.shape[1:] == (512, 8)):
++            return self.final_layer(x, tile_last_use=True)
++        return self.final_layer(x)
+diff --git a/direct3d/models/image_encoder.py b/direct3d/models/image_encoder.py
+index 3828f7c..07bf6c3 100644
+--- a/direct3d/models/image_encoder.py
++++ b/direct3d/models/image_encoder.py
+@@ -32,7 +32,7 @@ class DINOv3FeatureExtractor(torch.nn.Module):
+             )
+         image = self.normalize(image).to(weight.dtype)
+         tokens = backbone.embeddings(image)
+-        positions = backbone.rope_embeddings(image)
++        positions = backbone.rotary_emb(image)
+ 
+         # Transformers exposes the blocks on the backbone or its nested encoder.
+         blocks = getattr(backbone, "model", backbone).layer
+diff --git a/direct3d/models/sparse_atten.py b/direct3d/models/sparse_atten.py
+index b7c649b..047fba5 100644
+--- a/direct3d/models/sparse_atten.py
++++ b/direct3d/models/sparse_atten.py
+@@ -1,4 +1,5 @@
+ import math
++import os
+ 
+ import flash_attn
+ import torch
+@@ -52,11 +53,11 @@ def calc_window_partition(
+     return fwd_indices, bwd_indices, seq_lens
+ 
+ 
+-def sparse_windowed_scaled_dot_product_self_attention(qkv, window_size, partition):
++def sparse_windowed_scaled_dot_product_self_attention(qkv, window_size, partition, *, presorted=False):
+     fwd_indices, bwd_indices, seq_lens = partition
+     H = qkv.shape[2]
+     C = qkv.shape[3]
+-    qkv_feats = qkv[fwd_indices]  # [M, 3, H, C]
++    qkv_feats = qkv if presorted else qkv[fwd_indices]  # [M, 3, H, C]
+ 
+     if all(seq_len == window_size for seq_len in seq_lens):
+         B = len(seq_lens)
+@@ -160,14 +161,24 @@ class CrossAttention(nn.Module):
+             norm_layer(self.head_dim, elementwise_affine=True, eps=1e-6) if qk_norm else nn.Identity()
+         )
+         self.out_proj = nn.Linear(qdim, qdim, bias=True)
++        self.tile_query_norm = os.environ.get("DIRECT3D_V3_TILE_CROSS_NORM") == "1"
+ 
+     def forward(self, x, y, layout, layout_y=None):
++        if y is None:
++            if self.to_v.bias is not None or self.out_proj.bias is None:
++                raise ValueError("Projected null context requires bias-free V and a biased output projection.")
++            return self.out_proj(x.new_zeros((1, self.qdim))).expand(x.shape[0], -1)
+         q = self.to_q(x)
+         q = q.reshape(q.shape[0], self.num_heads, self.head_dim)  # [b, s1, h, d]
+ 
+         k = self.to_k(y).unflatten(-1, (self.num_heads, self.head_dim))
+         v = self.to_v(y).unflatten(-1, (self.num_heads, self.head_dim))
+-        q = self.q_norm(q)
++        if (self.tile_query_norm and not torch.is_grad_enabled() and q.is_cuda
++                and q.dtype == torch.float16 and not isinstance(self.q_norm, nn.Identity)):
++            for chunk in q.split(1024):
++                chunk.copy_(self.q_norm(chunk))
++        else:
++            q = self.q_norm(q)
+         k = self.k_norm(k)
+ 
+         kv = torch.stack([k, v], dim=-3)
+@@ -211,9 +222,49 @@ class Attention(nn.Module):
+         )
+         self.out_proj = nn.Linear(dim, dim)
+         self.rope = SparseRotaryPositionEmbedder(head_dim=self.head_dim, dim=3)
++        self.stage_qkv = os.environ.get("DIRECT3D_V3_STAGE_QKV") == "1"
++        self.sort_qkv = os.environ.get("DIRECT3D_V3_SORT_QKV") == "1"
+         assert num_heads % 2 == 0, "Split-window attention requires an even number of heads"
+ 
++    def _staged_forward(self, x, index, window_size, window_cache):
++        count = len(x)
++        half = self.num_heads // 2
++        phases = self.rope._get_phases(index[:, 1:].reshape(-1)).reshape(count, -1)
++        for slot, (projection, norm) in enumerate(((self.to_q, self.q_norm), (self.to_k, self.k_norm), (self.to_v, None))):
++            projected = projection(x).reshape(count, self.num_heads, self.head_dim)
++            if slot == 0:
++                regular = projected.new_empty((count, 3, half, self.head_dim))
++                shifted = torch.empty_like(regular)
++            for begin in range(0, count, 1024):
++                part = slice(begin, begin + 1024)
++                value = projected[part]
++                if norm is not None:
++                    value = norm(self.rope._rotary_embedding(value, phases[part]))
++                if self.sort_qkv:
++                    regular[window_cache[0][1][part], slot] = value[:, :half]
++                    shifted[window_cache[1][1][part], slot] = value[:, half:]
++                else:
++                    regular[part, slot].copy_(value[:, :half])
++                    shifted[part, slot].copy_(value[:, half:])
++            del projected, value
++        head0 = sparse_windowed_scaled_dot_product_self_attention(
++            regular, window_size, window_cache[0], presorted=self.sort_qkv
++        )
++        del regular
++        head1 = sparse_windowed_scaled_dot_product_self_attention(
++            shifted, window_size, window_cache[1], presorted=self.sort_qkv
++        )
++        del shifted
++        combined = torch.cat((head0, head1), dim=1).reshape(count, -1)
++        del head0, head1
++        return self.out_proj(combined)
++
+     def forward(self, x, index, window_size, window_cache):
++        if (self.stage_qkv and not torch.is_grad_enabled() and x.is_cuda and len(x)
++                and self.num_heads == 16 and self.head_dim == 96 and index.shape[1] == 4
++                and self.to_q.weight.dtype == torch.float16 and torch.is_autocast_enabled("cuda")
++                and torch.get_autocast_dtype("cuda") == torch.float16):
++            return self._staged_forward(x, index, window_size, window_cache)
+         N = len(x)
+ 
+         q = self.to_q(x)
+@@ -258,6 +309,12 @@ class MLP(nn.Module):
+         self.fc1 = nn.Linear(width, width * 4)
+         self.fc2 = nn.Linear(width * 4, width)
+         self.gelu = nn.GELU()
++        self.reuse_gelu = os.environ.get("DIRECT3D_V3_REUSE_GELU") == "1"
+ 
+     def forward(self, x):
+-        return self.fc2(self.gelu(self.fc1(x)))
++        hidden = self.fc1(x)
++        if self.reuse_gelu and not torch.is_grad_enabled() and hidden.is_cuda and hidden.dtype == torch.float16:
++            torch.ops.aten.gelu.out(hidden, approximate=self.gelu.approximate, out=hidden)
++        else:
++            hidden = self.gelu(hidden)
++        return self.fc2(hidden)
+diff --git a/direct3d/models/sparse_dit.py b/direct3d/models/sparse_dit.py
+index becbce7..0b6348f 100644
+--- a/direct3d/models/sparse_dit.py
++++ b/direct3d/models/sparse_dit.py
+@@ -1,4 +1,5 @@
+ import math
++import os
+ 
+ import torch
+ import torch.nn.functional as F
+@@ -114,6 +115,7 @@ class SparseDiTBlock(nn.Module):
+             self.skip_linear = None
+ 
+         self.mlp = MLP(width=hidden_size)
++        self.trim_temporaries = os.environ.get("DIRECT3D_V3_TRIM_BLOCK") == "1"
+ 
+         self.adaLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(hidden_size, 6 * hidden_size, bias=True))
+ 
+@@ -128,9 +130,12 @@ class SparseDiTBlock(nn.Module):
+         window_size=None,
+         window_cache=None,
+     ):
++        trim = self.trim_temporaries and not torch.is_grad_enabled()
+         if self.skip_linear is not None:
+             cat = torch.cat([skip_value, x], dim=-1)
+             x = self.skip_linear(cat)
++            if trim:
++                del cat, skip_value
+             x = self.skip_norm(x)
+ 
+         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+@@ -142,13 +147,19 @@ class SparseDiTBlock(nn.Module):
+         for i in range(len(layout)):
+             new_x_norm.append(x_norm[layout[i]] * (1 + scale_msa[i : i + 1]) + shift_msa[i : i + 1])
+         new_x_norm = torch.cat(new_x_norm, dim=0)
++        if trim:
++            del x_norm
+ 
+         attn_out = self.attn1(new_x_norm, index, window_size=window_size, window_cache=window_cache)
++        if trim:
++            del new_x_norm
+         new_attn_out = []
+         for i in range(len(layout)):
+             new_attn_out.append(attn_out[layout[i]] * gate_msa[i : i + 1])
+         new_attn_out = torch.cat(new_attn_out, dim=0)
+         x = x + new_attn_out
++        if trim:
++            del attn_out, new_attn_out
+ 
+         # Cross-Attention
+         x = x + self.attn2(self.norm2(x), text_states, layout)
+@@ -160,8 +171,12 @@ class SparseDiTBlock(nn.Module):
+         for i in range(len(layout)):
+             new_mlp_inputs.append(mlp_inputs[layout[i]] * (1 + scale_mlp[i : i + 1]) + shift_mlp[i : i + 1])
+         new_mlp_inputs = torch.cat(new_mlp_inputs, dim=0)
++        if trim:
++            del mlp_inputs
+ 
+         mlp_out = self.mlp(new_mlp_inputs)
++        if trim:
++            del new_mlp_inputs
+ 
+         new_mlp_out = []
+         for i in range(len(layout)):
+@@ -215,7 +230,9 @@ class SparseDiT(nn.Module):
+         cam_channels=0,
+     ):
+         super().__init__()
++        self.streamed_blocks = None
+         self.depth = depth
++        self.host_skips = os.environ.get("DIRECT3D_V3_HOST_SKIPS") == "1"
+         self.out_channels = in_channels
+         self.in_channels = in_channels
+         self.patch_size = patch_size
+@@ -257,10 +274,13 @@ class SparseDiT(nn.Module):
+             qk_norm_layer=RMSNorm,
+         )
+ 
+-    def forward(self, x, index, layout, t, cond: torch.Tensor, *, return_camera=False):
++    def forward(self, x, index, layout, t, cond: torch.Tensor, *, return_camera=False, null_context=False):
+         if return_camera and self.cam_decoder is None:
+             raise ValueError("Camera prediction requires a checkpoint with a configured camera head.")
++        if return_camera and null_context:
++            raise ValueError("Projected null context does not support camera prediction.")
+         x, t = x.to(cond.dtype), t.to(cond.dtype)
++        block_context = None if null_context else cond
+ 
+         t = self.t_embedder(t * self.time_factor)
+         s = self.x_embedder(x)
+@@ -268,20 +288,26 @@ class SparseDiT(nn.Module):
+         window0 = calc_window_partition(index, self.window_size, 0)
+         window1 = calc_window_partition(index, self.window_size, self.shift_window)
+         skip_value_list = []
++        host_skips = self.host_skips and s.is_cuda and not torch.is_grad_enabled()
+         for layer, block in enumerate(self.blocks):
++            if self.streamed_blocks is not None:
++                block = self.streamed_blocks.bind(layer, block)
+             skip_value = None if layer <= self.depth // 2 else skip_value_list.pop()
++            if host_skips and skip_value is not None:
++                skip_value = skip_value.to(s.device)
+             s = block(
+                 s,
+                 c,
+-                cond,
++                block_context,
+                 index,
+                 layout,
+                 skip_value=skip_value,
+                 window_size=self.window_size,
+                 window_cache=(window0, window1),
+             )
++            del skip_value
+             if layer < self.depth // 2:
+-                skip_value_list.append(s)
++                skip_value_list.append(s.cpu() if host_skips else s)
+         x = x.reshape(-1, self.patch_size**3, self.in_channels)
+         x = self.decoder(x, s, index, window_cache=(window0, window1), window_size=self.window_size).squeeze(
+             -1
+diff --git a/direct3d/models/stream_weights.py b/direct3d/models/stream_weights.py
+new file mode 100644
+index 0000000..1382010
+--- /dev/null
++++ b/direct3d/models/stream_weights.py
+@@ -0,0 +1,45 @@
++"""Lossless CPU weight backing and one reusable CUDA staging buffer."""
++from functools import partial
++
++import torch
++from torch.func import functional_call
++
++
++class StreamedBlocks:
++    def __init__(self, blocks, dtype, device):
++        self.layouts = []
++        self.host = []
++        self.bound = []
++        alignment = 256 // torch.empty((), dtype=dtype).element_size()
++        for block in blocks:
++            size = 0
++            layout = {}
++            if tuple(block.named_buffers()):
++                raise ValueError("Block streaming requires a parameter-only block.")
++            for name, param in block.named_parameters():
++                start = (size + alignment - 1) // alignment * alignment
++                size = start + param.numel()
++                layout[name] = (slice(start, size), param.shape)
++            self.layouts.append(layout)
++            self.host.append(torch.empty(size, dtype=dtype, device="cpu"))
++        self.staging = torch.empty(max(map(torch.numel, self.host)), dtype=dtype, device=device)
++        self.host_bytes = sum(x.numel() * x.element_size() for x in self.host)
++        for layout in self.layouts:
++            self.bound.append({name: self.staging[part].view(shape) for name, (part, shape) in layout.items()})
++
++    def store(self, layer, name, tensor):
++        part, shape = self.layouts[layer][name]
++        target = self.host[layer][part].view(shape)
++        target.copy_(tensor)
++        return target
++
++    def bind(self, layer, block):
++        if torch.is_grad_enabled() or block.training:
++            raise RuntimeError("Streamed blocks support inference only.")
++        host = self.host[layer]
++        # The same stream consumes and overwrites the staging buffer in order.
++        self.staging[:host.numel()].copy_(host)
++        def run(*args, **kwargs):
++            return functional_call(block, self.bound[layer], args, kwargs, strict=True)
++
++        return run
+diff --git a/direct3d/pipeline.py b/direct3d/pipeline.py
+index 2bbdd5d..70abeea 100644
+--- a/direct3d/pipeline.py
++++ b/direct3d/pipeline.py
+@@ -14,9 +14,9 @@ from .utils.image import BackgroundRemover, prepare_image
+ from .utils.mesh import export_mesh, load_coarse
+ 
+ RESOLUTIONS = (512, 1024, 1536)
+-DEFAULT_MODEL_ID = "wushuang98/Direct3D-V3-1.1"
+-DEFAULT_MAX_TOKENS = 180_000
+-DEFAULT_TARGET_FACES = 4_000_000
++DEFAULT_MODEL_ID = "wushuang98/Direct3D-V3"
++DEFAULT_MAX_TOKENS = 150_000
++DEFAULT_TARGET_FACES = 2_000_000
+ 
+ 
+ def _stage_overrides(value):
+@@ -35,11 +35,12 @@ class Direct3DV3Pipeline:
+     def __init__(
+         self, repo, *, image_encoder, torch_dtype, revision, local_files_only, stages=RESOLUTIONS, checkpoint=None
+     ):
+-        from .models.image_encoder import DINOv3FeatureExtractor
+-
++        if torch_dtype not in (torch.float16, torch.bfloat16):
++            raise ValueError("torch_dtype must be torch.float16 or torch.bfloat16.")
+         local = Path(repo).expanduser()
+         self.repo = local if local.is_dir() else str(repo)
+         self._stages = stages
++        self.dtype = torch_dtype
+         self.revision = revision
+         self.local_files_only = local_files_only
+         self.device = torch.device("cpu")
+@@ -49,16 +50,7 @@ class Direct3DV3Pipeline:
+             # Earlier releases load model_index.json directly.
+             config = {}
+         index = self._read_config(config.get("model_index", "model_index.json"))
+-        if torch_dtype is None:
+-            dtype_name = index.get("inference_dtype", "float16")
+-            dtypes = {"float16": torch.float16, "bfloat16": torch.bfloat16}
+-            if dtype_name not in dtypes:
+-                raise ValueError(f"Unsupported inference_dtype in the model index: {dtype_name!r}")
+-            torch_dtype = dtypes[dtype_name]
+-        if torch_dtype not in (torch.float16, torch.bfloat16):
+-            raise ValueError("torch_dtype must be torch.float16 or torch.bfloat16.")
+-        self.dtype = torch_dtype
+-        encoder_options = (
++        self._encoder_options = (
+             self._image_encoder_options(index)
+             if image_encoder is None
+             else {"model_name_or_path": image_encoder}
+@@ -66,18 +58,16 @@ class Direct3DV3Pipeline:
+         self._denoisers = {
+             stage: self._load_stage(stage, index[f"shape_transformers_{stage}"], checkpoint) for stage in stages
+         }
+-        self._encoder = DINOv3FeatureExtractor(
+-            **encoder_options, dtype=self.dtype, local_files_only=self.local_files_only
+-        )
++        self._encoder = None
+         self._remover = None
+ 
+     @classmethod
+     def from_pretrained(
+         cls,
+-        pretrained_model_name_or_path=DEFAULT_MODEL_ID,
++        pretrained_model_name_or_path,
+         *,
+         image_encoder=None,
+-        torch_dtype=None,
++        torch_dtype=torch.float16,
+         revision=None,
+         local_files_only=False,
+     ):
+@@ -98,7 +88,7 @@ class Direct3DV3Pipeline:
+         resolution,
+         config_repo=None,
+         image_encoder=None,
+-        torch_dtype=None,
++        torch_dtype=torch.float16,
+         revision=None,
+         local_files_only=False,
+     ):
+@@ -220,6 +210,14 @@ class Direct3DV3Pipeline:
+         mesh = load_coarse(coarse_mesh)
+         if self.device.type == "cpu":
+             self.to("cuda")
++        if self._encoder is None:
++            from .models.image_encoder import DINOv3FeatureExtractor
++
++            self._encoder = DINOv3FeatureExtractor(
++                **self._encoder_options,
++                dtype=self.dtype,
++                local_files_only=self.local_files_only,
++            )
+         with torch.cuda.device(self.device):
+             foreground = image if background_removed else self.remove_background(image)
+             pixels = prepare_image(foreground)
+diff --git a/direct3d/schedulers/x0_prediction_sampler.py b/direct3d/schedulers/x0_prediction_sampler.py
+index 96d9b53..d7643e6 100644
+--- a/direct3d/schedulers/x0_prediction_sampler.py
++++ b/direct3d/schedulers/x0_prediction_sampler.py
+@@ -1,5 +1,5 @@
+ import torch
+-from tqdm import tqdm
++from tqdm.auto import tqdm
+ 
+ 
+ @torch.inference_mode()
+@@ -16,6 +16,7 @@ def sample_x0(
+     resolution: int | None = None,
+     clamp_range: tuple[float, float] = (-1.0, 1.0),
+     on_sampling_step=None,
++    project_unconditional_bias=False,
+ ):
+     clamp_min, clamp_max = clamp_range
+     if not clamp_min <= clamp_max:
+@@ -33,23 +34,29 @@ def sample_x0(
+     timesteps = torch.linspace(0.0, 1.0, steps + 1, device=device)
+     desc = "Diffusion sampling"
+     if resolution is not None:
+-        desc = f"Sampling {resolution}³"
++        desc += f" resolution={resolution}"
+     for i in tqdm(range(steps), desc=f"{desc} shape={tuple(latents.shape)}"):
+         t = timesteps[i]
+         t_next = timesteps[i + 1]
+         timestep = t.reshape(1).to(latents.dtype)
+         x_cond = model(latents, latents_index, layout, timestep, cond)
+         if uncond is not None:
+-            x_uncond = model(latents, latents_index, layout, timestep, uncond)
++            if project_unconditional_bias:
++                x_uncond = model(latents, latents_index, layout, timestep, uncond, null_context=True)
++            else:
++                x_uncond = model(latents, latents_index, layout, timestep, uncond)
+             low, high = cfg_interval
+             interval_mask = (t < high) & ((low == 0) | (t > low))
+             cfg_scale_interval = torch.where(interval_mask, guidance_scale, 1.0)
+             output = x_uncond + cfg_scale_interval * (x_cond - x_uncond)
++            del x_uncond
+         else:
+             output = x_cond
++        del x_cond
+         output = output.clamp(clamp_min, clamp_max)
+         noise = torch.randn(output.shape, device=device, dtype=output.dtype, generator=generator)
+         latents = output * t_next + (1 - t_next) * noise
++        del output, noise
+         if on_sampling_step is not None:
+             on_sampling_step(resolution, i + 1, steps)
+     return latents
+diff --git a/direct3d/utils/sparse_mc.py b/direct3d/utils/sparse_mc.py
+index 5ae6357..93610a2 100644
+--- a/direct3d/utils/sparse_mc.py
++++ b/direct3d/utils/sparse_mc.py
+@@ -1,11 +1,19 @@
+ import base64
++import os
+ import warnings
+ 
+ import numpy as np
+ import torch
+ from skimage.measure._marching_cubes_lewiner_luts import CASESCLASSIC
+ 
+-from .fill_holes import fill_holes_torch
++
++
++def _release():
++    # Return freed blocks to the driver between differently sized temporaries. Without this the caching
++    # allocator reserved ~10.5 GB for ~5.9 GB of live data at 152k patches, spilling into shared memory on 8 GB
++    # GPUs. Values are unaffected.
++    if torch.cuda.is_available() and os.environ.get("DIRECT3D_V3_MC_RELEASE", "1") == "1":
++        torch.cuda.empty_cache()
+ 
+ 
+ def surface_cells(keys, sdf, resolution):
+@@ -20,8 +28,11 @@ def surface_cells(keys, sdf, resolution):
+         index = torch.searchsorted(keys, neighbors).clamp_max_(len(keys) - 1)
+         case = ((sdf[index] < 0).long() * bits).sum(1)
+         active = (case != 0) & (case != 255) & (keys[index] == neighbors).all(1)
+-        cells.append(index[active])
++        # Sample indices are < 2**31 (<= 1536**3 / 8 * 8 samples); int32 halves the cell table.
++        cells.append(index[active].int() if len(keys) < 2**31 else index[active])
+         cases.append(case[active])
++        del neighbors, index, case, active
++    _release()
+     return torch.cat(cells), torch.cat(cases)
+ 
+ 
+@@ -34,17 +45,24 @@ def get_mesh(sparse_sdf, keys, cubes, case_ids, voxel_size):
+     table = torch.from_numpy(table).to(device)
+     edges = torch.tensor(
+         [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]],
+-        device=device,
++        device=device, dtype=torch.int32 if cubes.dtype == torch.int32 else torch.int64,
+     )
+     rows = table[case_ids]
+     owners, slots = (rows >= 0).nonzero(as_tuple=True)
+     ends = edges[rows[owners, slots].long()]
+     ends = cubes[owners[:, None], ends]
++    del owners, slots, rows
++    _release()
+     # Pack each undirected sample pair into one integer to deduplicate shared edges.
+     n = len(keys)
+-    pair_keys = ends.amin(1) * n + ends.amax(1)
++    pair_keys = ends.amin(1).long().mul_(n).add_(ends.amax(1))
++    del ends
++    _release()
+     unique, faces = torch.unique(pair_keys, return_inverse=True)
++    del pair_keys
++    _release()
+     a, b = unique // n, unique % n
++    del unique
+ 
+     def positions(indices):
+         k = keys[indices]
+@@ -55,7 +73,7 @@ def get_mesh(sparse_sdf, keys, cubes, case_ids, voxel_size):
+     return vertices / (voxel_size - 1) - 0.5, faces.reshape(-1, 3)
+ 
+ 
+-def sparse_mc_infer(latent_sdf, latent_index, voxel_size, patch_size, mc_threshold):
++def sparse_mc_infer(latent_sdf, latent_index, voxel_size, patch_size, mc_threshold, *, fill_holes=True):
+     if len(latent_index) == 0:
+         raise ValueError("The sparse SDF is empty.")
+     origins = latent_index.long() * patch_size
+@@ -74,17 +92,15 @@ def sparse_mc_infer(latent_sdf, latent_index, voxel_size, patch_size, mc_thresho
+         raise ValueError("No SDF samples fall inside the voxel grid.")
+     sdf = latent_sdf.reshape_as(valid)[valid][order] - mc_threshold
+     del valid, coord, order
++    _release()
+     cubes, case_ids = surface_cells(keys, sdf, voxel_size)
+     vertices, faces = get_mesh(sdf, keys, cubes, case_ids, voxel_size)
+     del cubes, case_ids, sdf, keys
+-    try:
+-        # get_mesh normalizes the voxel grid to a unit cube at every resolution.
+-        faces = fill_holes_torch(vertices, faces, max_edge_length=0.30)
+-    except TypeError:
+-        warnings.warn(
+-            "Hole filling skipped. Rebuild third_party/fill_holes to enable the edge-length limit.",
+-            RuntimeWarning, stacklevel=2,
+-        )
+-    except RuntimeError as error:
+-        warnings.warn(f"Hole filling failed: {error}", RuntimeWarning, stacklevel=2)
++    if fill_holes:
++        from .fill_holes import fill_holes_torch
++
++        try:
++            faces = fill_holes_torch(vertices, faces, max_edge_length=0.30)
++        except RuntimeError as error:
++            warnings.warn(f"Hole filling failed: {error}", RuntimeWarning, stacklevel=2)
+     return vertices, faces
+diff --git a/direct3d/utils/voxelization.py b/direct3d/utils/voxelization.py
+index 089c9cb..aea819c 100644
+--- a/direct3d/utils/voxelization.py
++++ b/direct3d/utils/voxelization.py
+@@ -1,14 +1,23 @@
+ from itertools import product
++import os
+ 
+ import cudavoxelize
+ import torch
+ 
+ 
+-def voxelize(vertices, faces, dim, patch_size):
++def voxelize(vertices, faces, dim, patch_size, *, search_margin=8.0):
+     vertices = vertices.to(torch.float32).contiguous() * 0.5
+     faces = faces.to(device=vertices.device, dtype=torch.int32).contiguous()
++    backend = os.environ.get("DIRECT3D_V3_VOXEL_BACKEND", "dense")
++    if backend == "sparse":
++        from . import _d3patch_sm120
++        occupied = _d3patch_sm120.occupied(vertices, faces, dim, patch_size, search_margin)
++        coords = occupied.nonzero()
++        return torch.cat((torch.zeros_like(coords[:, :1]), coords), dim=1)
++    if backend != "dense":
++        raise ValueError(f"Unknown DIRECT3D_V3_VOXEL_BACKEND: {backend!r}; expected dense or sparse.")
+     voxel = torch.zeros(dim**3, device=vertices.device, dtype=torch.bool)
+-    cudavoxelize.voxelize(vertices, faces, voxel, len(faces), dim, 8.0)
++    cudavoxelize.voxelize(vertices, faces, voxel, len(faces), dim, search_margin)
+     voxel = voxel.view(dim, dim, dim)
+     grid = dim // patch_size
+     occupied = torch.zeros(grid**3, device=vertices.device, dtype=torch.bool)
+@@ -25,20 +34,29 @@ def voxelize(vertices, faces, dim, patch_size):
+     return torch.cat((torch.zeros_like(coords[:, :1]), coords), dim=1)
+ 
+ 
+-def mesh_patches(vertices, faces, resolution, patch_size, max_tokens):
++def mesh_patches(vertices, faces, resolution, patch_size, max_tokens, *, on_accepted=None, search_margin=8.0, allow_shrink=True):
+     low, high = vertices.amin(dim=0), vertices.amax(dim=0)
+     extent = (high - low).max()
+     if extent <= 0:
+         raise ValueError("The coarse mesh has zero extent.")
+     centered = (vertices - (low + high) / 2) * (1.9 / extent)
+     scale = 1.0
++    retries = 0
+     while True:
+-        coords = voxelize(centered * scale, faces, dim=resolution, patch_size=patch_size)
++        coords = voxelize(centered * scale, faces, dim=resolution, patch_size=patch_size, search_margin=search_margin)
++        if retries == 0:
++            initial = len(coords)
+         if not len(coords):
+             raise ValueError(f"No occupied patches at resolution {resolution}.")
+         if len(coords) <= max_tokens:
++            if on_accepted is not None:
++                on_accepted(initial, len(coords), retries, scale)
+             return coords
++        if not allow_shrink:
++            raise ValueError(f"Preserve scale requires {initial:,} tokens for this mesh at {resolution}, "
++                             f"above the selected cap of {max_tokens:,}. Shrink to fit changes conditioning scale.")
+         # Once the centered mesh fits inside the central voxel, further scaling cannot free patches.
+         if scale < 1 / (resolution - 1):
+             raise ValueError(f"At resolution {resolution} the mesh needs at least {len(coords)} tokens.")
+         scale *= 0.99
++        retries += 1
+diff --git a/infer.py b/infer.py
+index 07c6c8e..433c8e9 100644
+--- a/infer.py
++++ b/infer.py
+@@ -179,6 +179,7 @@ def main():
+             max_tokens=args.max_tokens,
+             mc_threshold=args.mc_threshold,
+             target_faces=args.target_faces,
++            background_removed=True,
+         )
+         dest.parent.mkdir(parents=True, exist_ok=True)
+         result.export(dest)

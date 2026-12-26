@@ -1,0 +1,14 @@
+Direct3D-V3 1.1 + MIKU ROCm patches
+Copyright 2026 snow-The and contributors
+
+This repository contains patches and helper scripts for:
+
+- MIKU (https://github.com/DreamTechAI/MIKU), licensed under Apache-2.0.
+  See licenses/MIKU-LICENSE.
+- Direct3D-V3 (https://github.com/DreamTechAI/Direct3D-V3), licensed under MIT.
+  See licenses/Direct3D-V3-LICENSE.
+
+The patches modify upstream source code. Upstream copyright and license notices
+remain in the upstream repositories and in the license files above.
+
+No model weights, character assets, textures, or generated meshes are included.

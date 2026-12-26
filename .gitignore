@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Model weights / caches / outputs
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.onnx
+*.ckpt
+*.glb
+*.gltf
+*.obj
+*.fbx
+*.ply
+*.stl
+*.blend
+*.blend1
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.exr
+*.hdr
+*.mp4
+*.log
+outputs/
+out/
+cache/
+.cache/
+
+# Local scratch
+*.bak
+*.orig
+*.rej
+build_patches.sh
